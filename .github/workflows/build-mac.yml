@@ -1,0 +1,16 @@
+name: Build macOS DMG
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  mac:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (universal arm64 + x86_64)
+        run: bash scripts/build_mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TubeStack-macOS-dmg
+          path: TubeStack-macOS.dmg
