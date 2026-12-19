@@ -3,7 +3,7 @@
 
 namespace tube
 {
-constexpr int kNumFx = 20;
+constexpr int kNumFx = 36;
 
 /** Base pedal. Parameters arrive normalised 0..1. Pre-amp slots use tick(); post-cab slots use tickStereo(). */
 class Fx
@@ -12,7 +12,9 @@ public:
     virtual ~Fx() = default;
     virtual void prepare (double sr) { fs = sr; }
     virtual void reset() {}
-    virtual void setParams (float a, float b, float c) = 0;
+    virtual void setParams (float, float, float) {}
+    /** all knobs, normalised 0..1 (up to 8). Default forwards the first three. */
+    virtual void setAll (const float* p) { setParams (p[0], p[1], p[2]); }
     virtual float tick (float x) = 0;
     virtual void tickStereo (float& l, float& r) { const float m = tick (0.5f * (l + r)); l = r = m; }
 protected:
@@ -97,7 +99,7 @@ public:
         const float s = x * 0.7f + fastTanh (h * drive) * 0.8f;
         return tone.process (s) * lvl;
     }
-private:
+protected:
     Biquad hp; OnePoleLP pre, tone; float drive = 10.f, lvl = 1.f;
 };
 
@@ -117,7 +119,7 @@ public:
         v = 1.5f * v - 0.5f * v * v * v;          // cubic soft knee
         return lp.process (v * 0.5f) * lvl * 2.f;
     }
-private:
+protected:
     OnePoleLP pre, lp; float gain = 10.f, lvl = 1.f;
 };
 
@@ -209,7 +211,7 @@ public:
         const float wr = dl.read ((12.f + depth * std::sin (6.2831853f * (phase + 0.25f))) * sr);
         l += (wl - l) * mix; r += (wr - r) * mix;
     }
-private:
+protected:
     DelayLine dl; float phase = 0, rate = 1, depth = 3, mix = .5f;
 };
 
@@ -471,31 +473,330 @@ private:
 };
 
 //==============================================================================
-struct FxInfo { const char* name; const char* l1; const char* l2; const char* l3; };
+//  Boss-style, DOD-style and bass-preamp pedals
+//==============================================================================
+class Ns2Fx : public GateFx   // noise suppressor: Threshold, Decay
+{
+public:
+    void setAll (const float* p) override { GateFx::setParams (p[0], p[1], 0.6f); }
+};
+
+class Cs3Fx : public Fx   // compression sustainer: Level, Attack, Sustain, Tone
+{
+public:
+    void reset() override { env.reset(); hs.reset(); }
+    void setAll (const float* p) override
+    {
+        thrDb = -10.f - p[2] * 35.f; ratio = 3.f + p[2] * 9.f;
+        env.set (fs, 1.0 + p[1] * 30.0, 200.0);
+        makeup = (-thrDb) * (1.f - 1.f / ratio) * 0.5f + (p[0] - 0.5f) * 18.f;
+        hs.setHighShelf (fs, 3000.0, 0.7, (p[3] - 0.5) * 12.0);
+    }
+    float tick (float x) override
+    {
+        const float e = env.process (x), over = 20.f * std::log10 (e + 1e-6f) - thrDb;
+        const float gr = over > 0.f ? over * (1.f - 1.f / ratio) : 0.f;
+        return hs.process (x * dbToLin (makeup - gr));
+    }
+private:
+    EnvFollower env; Biquad hs; float thrDb = -20, ratio = 6, makeup = 0;
+};
+
+class Dod250Fx : public Fx   // classic DOD 250-style overdrive/preamp: Gain, Level
+{
+public:
+    void prepare (double sr) override { Fx::prepare (sr); hp.setHighPass (sr, 40.0, 0.7071); lp.setCutoff (sr, 6500.0); reset(); }
+    void reset() override { hp.reset(); lp.reset(); }
+    void setAll (const float* p) override { gain = dbToLin (6.f + p[0] * 34.f); lvl = dbToLin (-14.f + p[1] * 20.f); }
+    float tick (float x) override
+    {
+        const float v = hp.process (x) * gain;
+        const float y = v > 0.f ? fastTanh (v * 1.1f) : fastTanh (v * 0.9f);   // silicon-diode style, slightly asymmetric
+        return lp.process (y * 0.7f) * lvl;
+    }
+private:
+    Biquad hp; OnePoleLP lp; float gain = 10, lvl = 1;
+};
+
+class BassDiFx : public Fx   // SansAmp-style bass preamp: Level, Drive, Blend, Presence, Bass, Treble
+{
+public:
+    void prepare (double sr) override { Fx::prepare (sr); hp.setHighPass (sr, 30.0, 0.7071); dc.setCutoff (sr, 20.0); reset(); }
+    void reset() override { hp.reset(); dc.reset(); bs.reset(); tr.reset(); pr.reset(); }
+    void setAll (const float* p) override
+    {
+        lvl = dbToLin (-26.f + p[0] * 30.f); drive = dbToLin (p[1] * 32.f); blend = p[2];
+        bs.setLowShelf (fs, 100.0, 0.7, (p[4] - 0.5) * 24.0); tr.setHighShelf (fs, 3500.0, 0.7, (p[5] - 0.5) * 24.0);
+        pr.setHighShelf (fs, 6000.0, 0.7, p[3] * 9.0);
+    }
+    float tick (float x) override
+    {
+        float w = hp.process (x) * drive;
+        w = dc.process (fastTanh (w + 0.06f) - fastTanh (0.06f)) * 0.7f;
+        w = pr.process (tr.process (bs.process (w)));
+        return (x * (1.f - blend) + w * blend) * lvl;
+    }
+private:
+    Biquad hp, bs, tr, pr; DCBlock dc; float lvl = 1, drive = 4, blend = .5f;
+};
+
+class B7kFx : public Fx   // Darkglass B7K-style distortion: Level, Blend, Drive, Bass, Treble, Mids
+{
+public:
+    void prepare (double sr) override { Fx::prepare (sr); hp.setHighPass (sr, 90.0, 0.7071); dryLP.setCutoff (sr, 260.0); pre.setCutoff (sr, 9000.0); reset(); }
+    void reset() override { hp.reset(); dryLP.reset(); pre.reset(); bs.reset(); md.reset(); tr.reset(); }
+    void setAll (const float* p) override
+    {
+        lvl = dbToLin (-26.f + p[0] * 28.f); blend = p[1]; drive = dbToLin (8.f + p[2] * 38.f);
+        bs.setLowShelf (fs, 80.0, 0.7, (p[3] - 0.5) * 24.0); tr.setHighShelf (fs, 3500.0, 0.7, (p[4] - 0.5) * 24.0);
+        md.setPeak (fs, 700.0, 0.8, (p[5] - 0.5) * 20.0);
+    }
+    float tick (float x) override
+    {
+        float w = pre.process (hp.process (x)) * drive;
+        w = fastTanh (w * 1.5f) * 0.6f + std::clamp (w, -0.5f, 0.5f) * 0.4f;     // tight, hard-edged clip
+        w = tr.process (md.process (bs.process (w)));
+        const float low = dryLP.process (x);                                       // keep the low end clean
+        return (low * (1.f - blend) + (x - low) * (1.f - blend) * 0.5f + w * blend * 0.9f) * lvl;
+    }
+private:
+    Biquad hp, bs, md, tr; OnePoleLP dryLP, pre; float lvl = 1, blend = .5f, drive = 20;
+};
+
+class Sd1Fx : public OverdriveFx   // Level, Tone, Drive; asymmetric clipping
+{
+public:
+    void setAll (const float* p) override { OverdriveFx::setParams (p[2], p[1], p[0]); }
+    float tick (float x) override
+    {
+        const float h = hp.process (pre.process (x)), v = h * drive;
+        const float c = v > 0.f ? fastTanh (v) : fastTanh (v * 0.7f) * 1.2f;
+        return tone.process (x * 0.6f + c * 0.85f) * lvl;
+    }
+};
+
+class Bd2Fx : public OverdriveFx   // Level, Tone, Gain; open, dynamic overdrive
+{
+public:
+    void setAll (const float* p) override { OverdriveFx::setParams (p[2], p[1], p[0]); }
+    float tick (float x) override
+    {
+        const float v = pre.process (x) * drive * 0.5f;
+        const float c = fastTanh (v) * 0.7f + std::clamp (v, -0.8f, 0.8f) * 0.3f;
+        return tone.process (x * 0.4f + c * 0.9f) * lvl;
+    }
+};
+
+class Odb3Fx : public Fx   // Level, Low EQ, High EQ, Balance, Gain
+{
+public:
+    void prepare (double sr) override { Fx::prepare (sr); pre.setCutoff (sr, 8000.0); reset(); }
+    void reset() override { pre.reset(); lo.reset(); hi.reset(); }
+    void setAll (const float* p) override
+    {
+        lvl = dbToLin (-24.f + p[0] * 24.f); bal = p[3]; gain = dbToLin (4.f + p[4] * 36.f);
+        lo.setLowShelf (fs, 100.0, 0.7, (p[1] - 0.5) * 24.0); hi.setHighShelf (fs, 3000.0, 0.7, (p[2] - 0.5) * 24.0);
+    }
+    float tick (float x) override
+    {
+        float w = fastTanh (pre.process (x) * gain) * 0.7f;
+        w = hi.process (lo.process (w));
+        return (x * (1.f - bal) + w * bal * 1.1f) * lvl;
+    }
+private:
+    OnePoleLP pre; Biquad lo, hi; float lvl = 1, bal = .5f, gain = 10;
+};
+
+class Ds1Fx : public DistortionFx   // Tone, Level, Dist
+{
+public:
+    void prepare (double sr) override { DistortionFx::prepare (sr); split.setCutoff (sr, 1000.0); }
+    void reset() override { DistortionFx::reset(); split.reset(); }
+    void setAll (const float* p) override { DistortionFx::setParams (p[2], 0.0f, p[1]); tone = p[0]; }
+    float tick (float x) override
+    {
+        float v = std::clamp (pre.process (x) * gain, -0.5f, 0.5f) * 2.f;
+        const float low = split.process (v), high = v - low;
+        return (low * (1.f - tone) + high * tone) * 1.3f * lvl;
+    }
+private:
+    OnePoleLP split; float tone = .5f;
+};
+
+class MuffFx : public Fx   // Sustain, Tone, Volume
+{
+public:
+    void prepare (double sr) override { Fx::prepare (sr); dc.setCutoff (sr, 20.0); lo.setCutoff (sr, 1200.0); pre.setCutoff (sr, 9000.0); reset(); }
+    void reset() override { dc.reset(); lo.reset(); pre.reset(); }
+    void setAll (const float* p) override { gain = dbToLin (10.f + p[0] * 36.f); tone = p[1]; lvl = dbToLin (-20.f + p[2] * 20.f); }
+    float tick (float x) override
+    {
+        float s = fastTanh (pre.process (x) * gain);
+        s = fastTanh (s * 4.f) * 0.8f;
+        const float low = lo.process (s), high = s - low;
+        return dc.process (low * (1.f - tone) * 1.4f + high * tone * 1.4f) * lvl;
+    }
+private:
+    DCBlock dc; OnePoleLP lo, pre; float gain = 20, tone = .5f, lvl = .3f;
+};
+
+class Oc2Fx : public Fx   // Boss OC-2-style: Oct 2, Oct 1, Direct
+{
+public:
+    void prepare (double sr) override { Fx::prepare (sr); trk.setCutoff (sr, 350.0); s1.setCutoff (sr, 200.0); s2.setCutoff (sr, 120.0); env.set (sr, 3.0, 60.0); reset(); }
+    void reset() override { trk.reset(); s1.reset(); s2.reset(); env.reset(); f1 = f2 = pos = false; }
+    void setAll (const float* p) override { g2 = p[0] * 1.3f; g1 = p[1] * 1.2f; gd = p[2]; }
+    float tick (float x) override
+    {
+        const float t = trk.process (x), e = env.process (x), thr = std::max (0.005f, 0.08f * e);
+        if (! pos && t > thr) { pos = true; f1 = ! f1; if (f1) f2 = ! f2; } else if (pos && t < -thr) pos = false;
+        return x * gd + s1.process ((f1 ? 1.f : -1.f) * e) * g1 + s2.process ((f2 ? 1.f : -1.f) * e) * g2;
+    }
+private:
+    OnePoleLP trk, s1, s2; EnvFollower env; bool f1 = false, f2 = false, pos = false; float g1 = .5f, g2 = .3f, gd = .5f;
+};
+
+class MuTronFx : public Fx   // envelope filter: Sens, Range, Peak, Mode (LP / BP / HP)
+{
+public:
+    void prepare (double sr) override { Fx::prepare (sr); env.set (sr, 5.0, 90.0); reset(); }
+    void reset() override { env.reset(); svf.reset(); }
+    void setAll (const float* p) override { sens = p[0]; base = 120.f + p[1] * 500.f; q = 1.5f + p[2] * 9.f; mode = p[3]; }
+    float tick (float x) override
+    {
+        const float e = env.process (x), mod = std::min (1.f, e * (3.f + sens * 22.f));
+        svf.set (fs, std::min (5000.0, (double) base * std::pow (2.0, (double) mod * 4.0)), q);
+        float lp, bp, hp; svf.process (x, lp, bp, hp);
+        const float y = mode < 0.33f ? lp * 1.4f : mode < 0.66f ? bp * 2.5f : hp * 1.4f;
+        return y + 0.15f * x;
+    }
+private:
+    EnvFollower env; SVF svf; float sens = .5f, base = 300.f, q = 4.f, mode = .5f;
+};
+
+class Ce2Fx : public ChorusFx   // Rate, Depth  (dry + wet, classic mono-style chorus)
+{
+public:
+    void setAll (const float* p) override { rate = 0.2f + p[0] * p[0] * 4.f; depth = 0.4f + p[1] * 3.0f; mix = 0.5f; }
+};
+
+class Ch1Fx : public ChorusFx   // E.Level, EQ, Rate, Depth
+{
+public:
+    void prepare (double sr) override { ChorusFx::prepare (sr); }
+    void reset() override { ChorusFx::reset(); fl.reset(); fr.reset(); }
+    void setAll (const float* p) override
+    {
+        rate = 0.1f + p[2] * p[2] * 5.f; depth = 0.5f + p[3] * 5.f; mix = p[0];
+        fl.setHighShelf (fs, 2000.0, 0.7, (p[1] - 0.5) * 18.0); fr.setHighShelf (fs, 2000.0, 0.7, (p[1] - 0.5) * 18.0);
+    }
+    void tickStereo (float& l, float& r) override
+    {
+        dl.push (0.5f * (l + r));
+        phase += rate / (float) fs; if (phase >= 1.f) phase -= 1.f;
+        const float sr = (float) fs * 0.001f;
+        const float wl = fl.process (dl.read ((12.f + depth * std::sin (6.2831853f * phase)) * sr));
+        const float wr = fr.process (dl.read ((12.f + depth * std::sin (6.2831853f * (phase + 0.25f))) * sr));
+        l += wl * mix; r += wr * mix;
+    }
+private:
+    Biquad fl, fr;
+};
+
+class Ph3Fx : public Fx   // Rate, Depth, Resonance, Mode (4 / 8 / 12 stages)
+{
+public:
+    void reset() override { for (auto& s : z) s = 0; fbState = 0; phase = 0; }
+    void setAll (const float* p) override
+    {
+        rate = 0.05f + p[0] * p[0] * 6.f; depth = p[1]; fb = p[2] * 0.9f; stages = p[3] < 0.33f ? 4 : p[3] < 0.66f ? 8 : 12;
+    }
+    float tick (float x) override
+    {
+        phase += rate / (float) fs; if (phase >= 1.f) phase -= 1.f;
+        const float lfo = 0.5f + 0.5f * std::sin (6.2831853f * phase);
+        const float fc = 250.f * std::pow (2.f, depth * lfo * 5.f);
+        const float t = std::tan (3.14159265f * std::min (fc, (float) fs * 0.4f) / (float) fs), a = (t - 1.f) / (t + 1.f);
+        float y = x + fb * fbState;
+        for (int i = 0; i < stages; ++i) { const float o = a * y + z[i]; z[i] = y - a * o; y = o; }
+        fbState = fastTanh (y);
+        return 0.5f * (x + y);
+    }
+private:
+    float z[12] = {}, fbState = 0, phase = 0, rate = .5f, depth = .5f, fb = .3f; int stages = 4;
+};
+
+class Dd3Fx : public DelayFx   // E.Level, F.Back, D.Time
+{
+public:
+    void setAll (const float* p) override { DelayFx::setParams (p[2], p[1], p[0]); }
+};
+
+class Geb7Fx : public Fx   // 7-band bass EQ + level (50, 120, 400, 500, 800, 4.5k, 10k Hz)
+{
+public:
+    void reset() override { for (auto& b : bands) b.reset(); }
+    void setAll (const float* p) override
+    {
+        static const double f[7] = { 50, 120, 400, 500, 800, 4500, 10000 };
+        for (int i = 0; i < 7; ++i) bands[i].setPeak (fs, f[i], 1.4, (p[i] - 0.5) * 30.0);
+        lvl = dbToLin ((p[7] - 0.5f) * 24.f);
+    }
+    float tick (float x) override { for (auto& b : bands) x = b.process (x); return x * lvl; }
+private:
+    Biquad bands[7]; float lvl = 1;
+};
+
+//==============================================================================
+constexpr int kMaxKnobs = 8;
+
+struct FxInfo
+{
+    const char* name;
+    uint32_t color;       // pedal body colour in the UI
+    int knobs;
+    const char* labels[kMaxKnobs];
+};
 
 inline const FxInfo& fxInfo (int type)
 {
     static const FxInfo t[kNumFx] = {
-        { "- Empty -",                    "", "", "" },
-        { "Noise Gate",                   "Threshold", "Release", "Depth" },
-        { "Compressor (opto-style)",      "Sustain", "Level", "Attack" },
-        { "Clean Boost",                  "Gain", "Treble", "Level" },
-        { "Overdrive (TS-style)",         "Drive", "Tone", "Level" },
-        { "Distortion (RAT-style)",       "Distortion", "Filter", "Volume" },
-        { "Fuzz (Face-style)",            "Fuzz", "Tone", "Level" },
-        { "Octaver",                      "Sub", "Octave Up", "Dry" },
-        { "Wah",                          "Pedal", "Q", "Mix" },
-        { "Envelope Filter",              "Sens", "Freq", "Q" },
-        { "Chorus",                       "Rate", "Depth", "Mix" },
-        { "Flanger",                      "Rate", "Depth", "Feedback" },
-        { "Phaser",                       "Rate", "Depth", "Feedback" },
-        { "Tremolo",                      "Rate", "Depth", "Shape" },
-        { "Delay (ping-pong)",            "Time", "Feedback", "Mix" },
-        { "Reverb",                       "Size", "Damp", "Mix" },
-        { "Acoustic Sim",                 "Body", "Sparkle", "Mix" },
-        { "Keys Sim (pitch-tracking)",    "Voice", "Tone", "Mix" },
-        { "Lo-Fi Crusher",                "Bits", "Rate", "Mix" },
-        { "3-Band EQ",                    "Low", "Mid", "High" },
+        { "- Empty -",                          0xff3a3a3a, 0, {} },
+        { "Noise Gate",                         0xff4a4f55, 3, { "Threshold", "Release", "Depth" } },
+        { "Boss NS-2-style Noise Suppressor",   0xff8a8f95, 2, { "Threshold", "Decay" } },
+        { "Compressor (opto-style)",            0xff2f6f8f, 3, { "Sustain", "Level", "Attack" } },
+        { "Boss CS-3-style Comp Sustainer",     0xff2f9d96, 4, { "Level", "Attack", "Sustain", "Tone" } },
+        { "Clean Boost",                        0xffb0b4b8, 3, { "Gain", "Treble", "Level" } },
+        { "DOD 250-style Overdrive/Preamp",     0xffe0cf3a, 2, { "Gain", "Level" } },
+        { "SansAmp-style Bass Preamp DI",       0xff1d1d1f, 6, { "Level", "Drive", "Blend", "Presence", "Bass", "Treble" } },
+        { "Darkglass B7K-style Distortion",     0xff3a2a55, 6, { "Level", "Blend", "Drive", "Bass", "Treble", "Mids" } },
+        { "Overdrive (TS-style)",               0xff3f9b4a, 3, { "Drive", "Tone", "Level" } },
+        { "Boss SD-1-style Super Overdrive",    0xffe3bf25, 3, { "Level", "Tone", "Drive" } },
+        { "Boss BD-2-style Blues Driver",       0xff3a78cf, 3, { "Level", "Tone", "Gain" } },
+        { "Boss ODB-3-style Bass Overdrive",    0xffb58a2b, 5, { "Level", "Low EQ", "High EQ", "Balance", "Gain" } },
+        { "Distortion (RAT-style)",             0xff202020, 3, { "Distortion", "Filter", "Volume" } },
+        { "Boss DS-1-style Distortion",         0xffe46a1c, 3, { "Tone", "Level", "Dist" } },
+        { "Fuzz (Face-style)",                  0xffa52a2a, 3, { "Fuzz", "Tone", "Level" } },
+        { "Fuzz (Muff-style)",                  0xff2c2c30, 3, { "Sustain", "Tone", "Volume" } },
+        { "Octaver (Sub / Up)",                 0xff6a4fa0, 3, { "Sub", "Octave Up", "Dry" } },
+        { "Boss OC-2-style Octave",             0xffcf4d2a, 3, { "Oct 2", "Oct 1", "Direct" } },
+        { "Wah",                                0xff6d7077, 3, { "Pedal", "Q", "Mix" } },
+        { "Envelope Filter (Mu-Tron-style)",    0xffb7791f, 4, { "Sens", "Range", "Peak", "Mode" } },
+        { "Chorus",                             0xff4f93c9, 3, { "Rate", "Depth", "Mix" } },
+        { "Boss CE-2-style Chorus",             0xff7fb4e3, 2, { "Rate", "Depth" } },
+        { "Boss CH-1-style Super Chorus",       0xff63a3d6, 4, { "E.Level", "EQ", "Rate", "Depth" } },
+        { "Flanger",                            0xff8a5aa8, 3, { "Rate", "Depth", "Feedback" } },
+        { "Phaser",                             0xffd48a2a, 3, { "Rate", "Depth", "Feedback" } },
+        { "Boss PH-3-style Phase Shifter",      0xffd36fa8, 4, { "Rate", "Depth", "Resonance", "Mode" } },
+        { "Tremolo",                            0xff3d8a73, 3, { "Rate", "Depth", "Shape" } },
+        { "Delay (ping-pong)",                  0xff2f5fa8, 3, { "Time", "Feedback", "Mix" } },
+        { "Boss DD-3-style Digital Delay",      0xffe4e4e4, 3, { "E.Level", "F.Back", "D.Time" } },
+        { "Reverb",                             0xff3c8f87, 3, { "Size", "Damp", "Mix" } },
+        { "Acoustic Sim",                       0xff9a6b3a, 3, { "Body", "Sparkle", "Mix" } },
+        { "Keys Sim (pitch-tracking)",          0xff7a3f9a, 3, { "Voice", "Tone", "Mix" } },
+        { "Lo-Fi Crusher",                      0xff5a5f2a, 3, { "Bits", "Rate", "Mix" } },
+        { "3-Band EQ",                          0xff6b6f73, 3, { "Low", "Mid", "High" } },
+        { "Boss GEB-7-style 7-Band Bass EQ",    0xff8f9296, 8, { "50", "120", "400", "500", "800", "4.5k", "10k", "Level" } },
     };
     return t[std::clamp (type, 0, kNumFx - 1)];
 }
@@ -505,24 +806,40 @@ inline std::unique_ptr<Fx> createFx (int type)
     switch (type)
     {
         case 1:  return std::make_unique<GateFx>();
-        case 2:  return std::make_unique<CompressorFx>();
-        case 3:  return std::make_unique<BoostFx>();
-        case 4:  return std::make_unique<OverdriveFx>();
-        case 5:  return std::make_unique<DistortionFx>();
-        case 6:  return std::make_unique<FuzzFx>();
-        case 7:  return std::make_unique<OctaverFx>();
-        case 8:  return std::make_unique<WahFx>();
-        case 9:  return std::make_unique<EnvFilterFx>();
-        case 10: return std::make_unique<ChorusFx>();
-        case 11: return std::make_unique<FlangerFx>();
-        case 12: return std::make_unique<PhaserFx>();
-        case 13: return std::make_unique<TremoloFx>();
-        case 14: return std::make_unique<DelayFx>();
-        case 15: return std::make_unique<ReverbFx>();
-        case 16: return std::make_unique<AcousticFx>();
-        case 17: return std::make_unique<KeysFx>();
-        case 18: return std::make_unique<LoFiFx>();
-        case 19: return std::make_unique<EqFx>();
+        case 2:  return std::make_unique<Ns2Fx>();
+        case 3:  return std::make_unique<CompressorFx>();
+        case 4:  return std::make_unique<Cs3Fx>();
+        case 5:  return std::make_unique<BoostFx>();
+        case 6:  return std::make_unique<Dod250Fx>();
+        case 7:  return std::make_unique<BassDiFx>();
+        case 8:  return std::make_unique<B7kFx>();
+        case 9:  return std::make_unique<OverdriveFx>();
+        case 10: return std::make_unique<Sd1Fx>();
+        case 11: return std::make_unique<Bd2Fx>();
+        case 12: return std::make_unique<Odb3Fx>();
+        case 13: return std::make_unique<DistortionFx>();
+        case 14: return std::make_unique<Ds1Fx>();
+        case 15: return std::make_unique<FuzzFx>();
+        case 16: return std::make_unique<MuffFx>();
+        case 17: return std::make_unique<OctaverFx>();
+        case 18: return std::make_unique<Oc2Fx>();
+        case 19: return std::make_unique<WahFx>();
+        case 20: return std::make_unique<MuTronFx>();
+        case 21: return std::make_unique<ChorusFx>();
+        case 22: return std::make_unique<Ce2Fx>();
+        case 23: return std::make_unique<Ch1Fx>();
+        case 24: return std::make_unique<FlangerFx>();
+        case 25: return std::make_unique<PhaserFx>();
+        case 26: return std::make_unique<Ph3Fx>();
+        case 27: return std::make_unique<TremoloFx>();
+        case 28: return std::make_unique<DelayFx>();
+        case 29: return std::make_unique<Dd3Fx>();
+        case 30: return std::make_unique<ReverbFx>();
+        case 31: return std::make_unique<AcousticFx>();
+        case 32: return std::make_unique<KeysFx>();
+        case 33: return std::make_unique<LoFiFx>();
+        case 34: return std::make_unique<EqFx>();
+        case 35: return std::make_unique<Geb7Fx>();
         default: return nullptr;
     }
 }
